@@ -2,6 +2,32 @@
 
 `QMT_SERVICE.py` runs inside the QMT Windows strategy runtime. The main AlphaForge process connects to its HTTP/WebSocket service. This directory is a Git submodule; pushing its commit updates source control only, never the Windows QMT process.
 
+## Generic read-only data API (`generic-call-1`)
+
+Both routes below require the existing `X-Token`. Start with `GET /api/capabilities`: `api_version`, `allow_rule`, `caps` and the sorted `allowed_functions` describe **this running ContextInfo**, not every function in the vendor manuals. A 404 here means the Windows model has not been upgraded.
+
+`POST /api/data/call` accepts a JSON object with `fn`, optional `args` (array, default `[]`) and optional `kwargs` (object, default `{}`). Only callable methods **on ContextInfo** matching `^get_[a-z0-9_]+$` are eligible. Names containing `order`, `trade`, `account`, `deal`, `position`, `pass`, `cancel`, `money`, `credit` or `smart_algo` are denied, as are explicitly listed account/strategy readers (e.g. `get_holding`, `get_debt_contract`, `get_new_purchase_limit`, `get_result_records`; see `allow_rule.denied_names` for the exact list). No globals, dotted attribute traversal, property access, or order submission. Trading and account operations keep their dedicated endpoints.
+
+Example: read one symbol's local tick cache **without subscribing**:
+
+```json
+{"fn":"get_market_data_ex","args":[[],["600000.SH"],"tick","20250102000000","20250102235959",-1,"none",false,false]}
+```
+
+A success is `{"fn":"get_market_data_ex","result":...}`. A legitimate native `None` is JSON `null`; a native exception is HTTP 500, not a successful empty result. Arguments must be JSON with finite numbers; the request body is limited to 64 KiB and the serialized result envelope to 16 MiB. On 413 page by time range or symbol list rather than retrying the same payload.
+
+History bounds apply to positional **and** named arguments. Use ContextInfo's parameter names/layouts, not xtdata's. Supply explicit QMT symbols; `get_history_data` uses the actual model universe. Use named arguments for opaque native signatures if the bridge can't identify positional bounds. A period reader that cannot be bounded is refused. Generic calls cannot opt into subscriptions or downloads. `get_market_data_ex` always reads locally (`subscribe=false`). The [QMT FAQ](https://dict.thinktrader.net/innerApi/question_answer.html) notes that legacy `get_market_data` auto-subscribes **without a releasable subscription ID**. The generic route therefore omits/refuses it unless the runtime exposes an explicit `subscribe` switch that the bridge can pin to `false`; use `_ex` instead. The dedicated legacy route is unchanged.
+
+| Call period | Max symbols | Time window (Beijing time) | Positive count limit |
+|---|---:|---|---:|
+| `1d` | 20 | 366 days | 366 |
+| `1m`, `5m` | 5 | 7 days | 2000 |
+| `tick` and everything else (including `follow` and Level 2) | 5 | Explicit start and end on the **same date** | 2000 |
+
+`count=-1` reads the whole bounded interval and always requires both timestamps (`YYYYMMDD` or `YYYYMMDDhhmmss`). Daily and 1m/5m calls may alternatively request a bounded positive count. For `get_local_data`, use `count=-1` with a start date (a positive count reads backwards from the end, not necessarily within the supplied range); for `get_trading_dates`, a start date requires an end date. Legacy data routes remain available.
+
+`POST /api/data/download` still takes `{client_id, symbols, period, start_time, end_time}` and returns the existing 202 job. Use 14-digit Beijing timestamps, wait for success with `GET /api/data/download?id=...`, then read the local cache. `period` must match `^[0-9a-z]+$`; native QMT support and account entitlement determine whether a job succeeds. Page `1d` downloads at 366 days; `1m`, `3m`, `5m`, `15m`, `30m`, `60m`, `1h` at 7 days. For `tick`, `l2*` and other periods, each job must fit on one Beijing calendar date (no exchange holiday assumption). These are **time**, not symbol-batch limits on downloads. The shared fair queue, client IDs, cross-client deduplication, status polling and retention have not changed. Existing callers issuing longer jobs must page them before deploying this revision.
+
 ## Deploy a bridge revision on Windows
 
 Bridge revisions that change the QMT data protocol must be switched as a coordinated pair with all project callers. There is no transparent mixed-version window: old callers with the new bridge lose manifest/automatic backfill and `history_data download=true` now returns 400; new callers with an old bridge get 404 for the download endpoint. Stop affected writers, deploy the bridge and update/reload callers together, then verify. Roll back the caller and bridge together as well.

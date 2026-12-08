@@ -1,4 +1,5 @@
 # -*- coding: gbk -*-
+import inspect
 import json
 import locale
 from math import isfinite
@@ -21,6 +22,36 @@ PORT = 10086
 
 _QMT_FIELDS = ("open", "high", "low", "close", "volume", "amount")
 _QMT_TIMEZONE = timezone(timedelta(hours=8))
+
+_BRIDGE_API_VERSION = "generic-call-1"
+_CALL_BODY_BYTES = 64 * 1024
+_CALL_RESPONSE_BYTES = 16 * 1024 * 1024
+_CALL_NAME = r"^get_[a-z0-9_]+$"
+_CALL_DENIED_PARTS = ("order", "trade", "account", "deal", "position", "pass", "cancel", "money", "credit", "smart_algo")
+# Include account/strategy readers whose names do not mention an account or order.
+_CALL_DENIED_NAMES = frozenset({
+    "get_trade_detail_data", "get_value_by_order_id", "get_last_order_id", "get_holding", "get_holdings",
+    "get_asset", "get_assets", "get_total_asset", "get_capital", "get_balance", "get_cash", "get_available_cash",
+    "get_portfolio", "get_debt_contract", "get_assure_contract",
+    "get_enable_short_contract", "get_new_purchase_limit", "get_ipo_data", "get_unclosed_compacts",
+    "get_closed_compacts", "get_comb_option", "get_basket", "get_result_records", "get_net_value",
+    "get_commission", "get_slippage",
+})
+_DAILY_PAGE = {"symbols": 20, "days": 366, "count": 366}
+_MINUTE_PAGE = {"symbols": 5, "days": 7, "count": 2000}
+_SINGLE_DAY_PAGE = {"symbols": 5, "days": 1, "count": 2000, "same_date": True}
+_DOWNLOAD_MINUTES = ("1m", "3m", "5m", "15m", "30m", "60m", "1h")
+_DOWNLOAD_PERIOD = r"^[0-9a-z]+$"
+
+# ContextInfo (not xtdata) positional layouts; native bindings need not expose a Python signature.
+_PERIOD_READERS = {
+    "get_market_data_ex": "fields stock_code period start_time end_time count dividend_type fill_data subscribe".split(),
+    "get_market_data": "fields stock_code start_time end_time skip_paused period dividend_type count".split(),
+    "get_local_data": "stock_code start_time end_time period divid_type count".split(),
+    "get_trading_dates": "stockcode start_date end_date count period".split(),
+    "get_history_data": "len period field dividend_type skip_paused".split(),
+    "get_north_finance_change": ["period"],
+}
 
 
 # ===================================
@@ -930,22 +961,233 @@ class DateLocationHandler(BaseHandler):
         ret = safe_call(self.ctx().get_date_location, strdate)
         self.write(json.dumps({"strdate": strdate, "location": ret}, ensure_ascii=False))
 
-def validate_history_page(stocks, period, start_time, end_time, count):
-    # Bound model-thread local reads too; clients page archives rather than monopolize the IOLoop.
-    if len(stocks) > (20 if period == "1d" else 5):
-        raise HTTPError(400, "history page exceeds symbol limit (20 daily / 5 intraday)")
-    if count == 0 or count < -1 or count > (366 if period == "1d" else 2000):
+def validate_history_page(stocks, period, start_time, end_time, count, caps=None):
+    # The legacy history_data route retains its existing daily/intraday policy.
+    caps = caps or (_DAILY_PAGE if period == "1d" else _MINUTE_PAGE)
+    if len(stocks) > caps["symbols"]:
+        raise HTTPError(400, "history page exceeds symbol limit (%s)" % caps["symbols"])
+    if count == 0 or count < -1 or count > caps["count"]:
         raise HTTPError(400, "history count exceeds page limit")
     if count == -1 and (not start_time or not end_time):
         raise HTTPError(400, "unbounded history requires explicit start_time and end_time")
+    if caps.get("same_date") and (not start_time or not end_time or start_time[:8] != end_time[:8]):
+        raise HTTPError(400, "tick/unknown period requires start and end on one Beijing date")
     if start_time and end_time:
         try:
             start = datetime.strptime(str(start_time), "%Y%m%d" if len(str(start_time)) == 8 else "%Y%m%d%H%M%S")
             end = datetime.strptime(str(end_time), "%Y%m%d" if len(str(end_time)) == 8 else "%Y%m%d%H%M%S")
         except ValueError:
             raise HTTPError(400, "history timestamps must be YYYYMMDD or YYYYMMDDhhmmss")
-        if end < start or end - start > timedelta(days=366 if period == "1d" else 7):
-            raise HTTPError(400, "history page exceeds time range (366 daily / 7 intraday days)")
+        if end < start or end - start > timedelta(days=caps["days"]):
+            raise HTTPError(400, "history page exceeds time range (%s days)" % caps["days"])
+
+
+def call_name_allowed(name):
+    return (isinstance(name, str) and re.fullmatch(_CALL_NAME, name) is not None
+            and name not in _CALL_DENIED_NAMES and not any(part in name for part in _CALL_DENIED_PARTS))
+
+
+def context_reader(ctx, name):
+    # Never traverse a dotted path, dispatch a global, or evaluate a property to discover a method.
+    if not call_name_allowed(name) or isinstance(inspect.getattr_static(ctx, name, None), property):
+        return None
+    method = getattr(ctx, name, None)
+    if not callable(method):
+        return None
+    if name == "get_market_data":
+        # The legacy binding auto-subscribes with no releasable ID. Only dispatch if
+        # this runtime exposes an actual local-only switch, not just **kwargs.
+        try:
+            params = inspect.signature(method).parameters
+        except (ValueError, TypeError):
+            params = {}
+        if any(key not in params or params[key].kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+               for key in ("subscribe", "period")):
+            raise HTTPError(403, "legacy get_market_data cannot disable subscriptions; use get_market_data_ex")
+    return method
+
+
+def check_unlabelled_args(values, has_period):
+    # Lists and QMT symbols can still be passed positionally to an opaque getter.
+    # Other strings could select a period (including a native empty/default sentinel).
+    if values and (has_period or any(isinstance(v, str) and not re.fullmatch(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", v)
+                                     for v in values)):
+        raise HTTPError(400, "cannot identify positional history bounds; use named arguments")
+
+
+def bind_data_call(fn, method, args, kwargs):
+    """Bind the bounds and pin the native subscription switch before dispatch."""
+    try:
+        signature = inspect.signature(method)
+    except (ValueError, TypeError):
+        signature = None
+    layout = _PERIOD_READERS.get(fn)
+    if layout and (signature is None or "period" not in signature.parameters):
+        # Boost/extension methods may expose only (*args, **kwargs). Use the documented layout.
+        names = layout[:len(args)]
+        if len(args) > len(layout) or set(kwargs) - set(layout) or set(names).intersection(kwargs):
+            raise HTTPError(400, "invalid or duplicate ContextInfo arguments for %s" % fn)
+        named = dict(zip(names, args), **kwargs)
+        if fn == "get_market_data_ex":
+            # Use the same nine positional slots as HistoryDataHandler. Some native
+            # wrappers accept **kwargs without binding a keyword to the subscribe slot.
+            defaults = ([], [], "follow", "", "", -1, "follow", True, False)
+            args[:] = [named.get(key, default) for key, default in zip(layout, defaults)]
+            kwargs.clear()
+        return named
+    if signature is None:
+        check_unlabelled_args(args, "period" in kwargs)
+        return kwargs
+    try:
+        bound = signature.bind(*args, **kwargs)
+    except TypeError as exc:
+        raise HTTPError(400, "invalid function arguments: %s" % exc)
+    pin_subscribe = fn in ("get_market_data_ex", "get_market_data")
+    if pin_subscribe:
+        switch = signature.parameters.get("subscribe")
+        if switch is None or switch.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            raise HTTPError(400, "cannot verify the native subscribe switch")
+        bound.arguments.setdefault("subscribe", False)  # Never inherit QMT's True default.
+    bound.apply_defaults()
+    named = {}
+    for name, value in bound.arguments.items():
+        kind = signature.parameters[name].kind
+        if kind == inspect.Parameter.VAR_KEYWORD:
+            if set(named).intersection(value):
+                raise HTTPError(400, "keyword cannot shadow a positional parameter")
+            named.update(value)
+        elif kind == inspect.Parameter.VAR_POSITIONAL:
+            check_unlabelled_args(value, "period" in signature.parameters or "period" in kwargs)
+        else:
+            named[name] = value
+    if pin_subscribe:
+        # BoundArguments also respects positional-only or keyword-only native slots.
+        args[:] = bound.args
+        kwargs.clear()
+        kwargs.update(bound.kwargs)
+    return named
+
+
+def history_argument(named, aliases, default):
+    matches = [v for k, v in named.items() if k.replace("_", "").lower() in aliases]
+    if len(matches) > 1:
+        raise HTTPError(400, "ambiguous history argument: %s" % aliases[0])
+    return matches[0] if matches else default
+
+
+def guard_data_call(ctx, fn, method, args, kwargs):
+    named = bind_data_call(fn, method, args, kwargs)
+    for flag in ("subscribe", "download"):
+        if named.get(flag, False) is not False:
+            raise HTTPError(400, "generic reads cannot %s; pass %s=false" % (flag, flag))
+    if fn not in _PERIOD_READERS and "period" not in named:
+        return
+    period = named.get("period", "1d" if fn in ("get_local_data", "get_trading_dates") else "follow")
+    if not isinstance(period, str) or not period:
+        raise HTTPError(400, "period must be a non-empty string")
+    stocks = history_argument(named, ("stockcode", "stocklist", "stock", "stocks", "symbols", "symbol", "codelist", "code"), None)
+    if fn == "get_history_data":  # This reader implicitly uses the entire QMT universe.
+        stocks = ctx.get_universe()
+    if isinstance(stocks, str):
+        stocks = [stocks]
+    if not isinstance(stocks, (list, tuple)) or not stocks or any(
+            not isinstance(s, str) or len(s) > 64 or not re.fullmatch(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", s) for s in stocks):
+        raise HTTPError(400, "period readers require explicit QMT symbols (no empty universe or wildcard)")
+    start = history_argument(named, ("starttime", "startdate", "start"), "")
+    end = history_argument(named, ("endtime", "enddate", "end"), "")
+    count = history_argument(named, ("count", "len", "length"), -1)
+    if type(count) is not int:
+        raise HTTPError(400, "history count must be a JSON integer")
+    if fn == "get_local_data" and start and count != -1:
+        raise HTTPError(400, "get_local_data counts backwards from end; use count=-1 for an explicit range")
+    if fn == "get_trading_dates" and start and not end:
+        raise HTTPError(400, "get_trading_dates requires end_date when start_date is supplied")
+    for stamp in (start, end):
+        if not isinstance(stamp, str) or (stamp and not re.fullmatch(r"[0-9]{8}(?:[0-9]{6})?", stamp)):
+            raise HTTPError(400, "history timestamps must be YYYYMMDD or YYYYMMDDhhmmss")
+        if stamp:
+            try:
+                datetime.strptime(stamp, "%Y%m%d" if len(stamp) == 8 else "%Y%m%d%H%M%S")
+            except ValueError:
+                raise HTTPError(400, "invalid history timestamp")
+    caps = _DAILY_PAGE if period == "1d" else _MINUTE_PAGE if period in ("1m", "5m") else _SINGLE_DAY_PAGE
+    validate_history_page(stocks, period, start, end, count, caps)
+
+
+def encode_call_result(fn, result):
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, default=str, separators=(",", ":"))
+    output = bytearray()
+    for chunk in encoder.iterencode({"fn": fn, "result": to_jsonable(result)}):
+        remaining = _CALL_RESPONSE_BYTES - len(output)
+        if len(chunk) > remaining:
+            return None
+        chunk = chunk.encode("utf-8")
+        if len(chunk) > remaining:
+            return None
+        output.extend(chunk)
+    return bytes(output)
+
+
+class DataCallHandler(BaseHandler):
+    def json_body(self):
+        # BaseHandler.prepare authenticates before calling this parser.
+        if len(self.request.body or b"") > _CALL_BODY_BYTES:
+            raise HTTPError(413, "call body exceeds %s bytes" % _CALL_BODY_BYTES)
+        return super().json_body()
+
+    def post(self):
+        data = self.json_body()
+        fn, args, kwargs = data.get("fn"), data.get("args", []), data.get("kwargs", {})
+        if set(data) - {"fn", "args", "kwargs"} or not isinstance(args, list) or not isinstance(kwargs, dict):
+            raise HTTPError(400, "call expects fn, an args array and a kwargs object")
+        if not isinstance(fn, str):
+            raise HTTPError(400, "fn must be a string")
+        if not call_name_allowed(fn):
+            raise HTTPError(403, "function not allowed on the read-only interface")
+        ctx = self.ctx()
+        method = context_reader(ctx, fn)
+        if method is None:
+            raise HTTPError(404, "no such callable ContextInfo reader")
+        guard_data_call(ctx, fn, method, args, kwargs)
+        try:
+            # Do not use safe_call: a native None is data, an exception is failure.
+            response = encode_call_result(fn, method(*args, **kwargs))
+        except Exception as exc:
+            reason = str(exc) or type(exc).__name__
+            for secret in (TOKEN, ACCOUNT_ID):
+                if secret:
+                    reason = reason.replace(secret, "[redacted]")
+            logger.warning("QMT reader %s failed (%s)", fn, type(exc).__name__)
+            self.set_status(500)
+            self.finish(json.dumps({"error": "%s failed: %s" % (fn, reason[:300]), "status_code": 500}))
+            return
+        if response is None:
+            raise HTTPError(413, "call result exceeds response limit; page by time range or symbols")
+        self.write(response)
+
+
+class CapabilitiesHandler(BaseHandler):
+    def get(self):
+        ctx = self.ctx()
+        readers = []
+        for name in sorted(dir(ctx)):
+            try:
+                if context_reader(ctx, name) is not None:
+                    readers.append(name)
+            except Exception:
+                continue  # Some native descriptors are unavailable in a given QMT environment.
+        self.write(json.dumps({
+            "api_version": _BRIDGE_API_VERSION,
+            "allow_rule": {"scope": "callable ContextInfo methods", "name_pattern": _CALL_NAME,
+                           "denied_names": sorted(_CALL_DENIED_NAMES), "denied_substrings": _CALL_DENIED_PARTS,
+                           "requires_native_subscribe_switch": ["get_market_data"]},
+            "caps": {"call_body_bytes": _CALL_BODY_BYTES, "call_response_bytes": _CALL_RESPONSE_BYTES,
+                     "history": {"1d": _DAILY_PAGE, "1m": _MINUTE_PAGE, "5m": _MINUTE_PAGE, "default": _SINGLE_DAY_PAGE},
+                     "download": {"period_pattern": _DOWNLOAD_PERIOD, "range_days": dict(
+                         {p: download_range_days(p) for p in ("1d",) + _DOWNLOAD_MINUTES}, default=1),
+                         "single_day_requires_same_date": True}},
+            "allowed_functions": readers,
+        }))
 
 
 # 盘中只读有界本地分页；补数由全局后台队列负责。
@@ -988,6 +1230,14 @@ class HistoryDataHandler(BaseHandler):
         }, ensure_ascii=False, default=str))
 
 
+def download_range_days(period):
+    if period == "1d":
+        return _DAILY_PAGE["days"]
+    if period in _DOWNLOAD_MINUTES:
+        return _MINUTE_PAGE["days"]
+    return _SINGLE_DAY_PAGE["days"]
+
+
 def validate_download(data):
     if set(data) != {"client_id", "symbols", "period", "start_time", "end_time"}:
         raise HTTPError(400, "download requires only client_id, symbols, period, start_time and end_time")
@@ -999,8 +1249,8 @@ def validate_download(data):
     if any(not isinstance(symbol, str) or not re.fullmatch(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+", symbol) or len(symbol) > 64 for symbol in symbols):
         raise HTTPError(400, "symbols must be QMT codes such as 600000.SH")
     period = data["period"]
-    if period not in ("1d", "5m", "1m"):
-        raise HTTPError(400, "period must be 1d, 5m or 1m")
+    if not isinstance(period, str) or not re.fullmatch(_DOWNLOAD_PERIOD, period):
+        raise HTTPError(400, "download period must match " + _DOWNLOAD_PERIOD)
     start_time, end_time = data["start_time"], data["end_time"]
     try:
         if any(not isinstance(value, str) or not re.fullmatch(r"[0-9]{14}", value) for value in (start_time, end_time)):
@@ -1013,6 +1263,9 @@ def validate_download(data):
         raise HTTPError(400, "start_time must not exceed end_time")
     if end > datetime.now(_QMT_TIMEZONE).replace(tzinfo=None):
         raise HTTPError(400, "end_time must not be in the future (Beijing time)")
+    days = download_range_days(period)
+    if (days == 1 and start.date() != end.date()) or end - start > timedelta(days=days):
+        raise HTTPError(400, "download range exceeds %s day(s) for this period; page by time range" % days)
     return client_id, sorted(set(symbol.upper() for symbol in symbols)), period, start_time, end_time
 
 
@@ -2320,6 +2573,8 @@ def make_app():
         (r"/api/data/contract_multiplier", ContractMultiplierHandler),
         (r"/api/data/risk_free_rate", RiskFreeRateHandler),
         (r"/api/data/date_location", DateLocationHandler),
+        (r"/api/capabilities", CapabilitiesHandler),
+        (r"/api/data/call", DataCallHandler),
         (r"/api/data/history_data", HistoryDataHandler),
         (r"/api/data/download", DownloadHandler),
         (r"/api/data/market_data", MarketDataHandler),
