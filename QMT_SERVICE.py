@@ -988,6 +988,7 @@ def call_name_allowed(name):
 
 
 def context_reader(ctx, name):
+    import inspect  # QMT's runner drops this module-level name; bind it locally.
     # Never traverse a dotted path, dispatch a global, or evaluate a property to discover a method.
     if not call_name_allowed(name) or isinstance(inspect.getattr_static(ctx, name, None), property):
         return None
@@ -1017,6 +1018,7 @@ def check_unlabelled_args(values, has_period):
 
 def bind_data_call(fn, method, args, kwargs):
     """Bind the bounds and pin the native subscription switch before dispatch."""
+    import inspect  # QMT's runner drops this module-level name; bind it locally.
     try:
         signature = inspect.signature(method)
     except (ValueError, TypeError):
@@ -1169,13 +1171,16 @@ class DataCallHandler(BaseHandler):
 class CapabilitiesHandler(BaseHandler):
     def get(self):
         ctx = self.ctx()
-        readers = []
+        readers, errors = [], {}
         for name in sorted(dir(ctx)):
             try:
                 if context_reader(ctx, name) is not None:
                     readers.append(name)
-            except Exception:
-                continue  # Some native descriptors are unavailable in a given QMT environment.
+            except HTTPError:
+                continue
+            except Exception as exc:  # Some native descriptors are unavailable in a given QMT environment.
+                if call_name_allowed(name) and len(errors) < 5:
+                    errors[name] = ("%s: %s" % (type(exc).__name__, exc))[:200]
         self.write(json.dumps({
             "api_version": _BRIDGE_API_VERSION,
             "allow_rule": {"scope": "callable ContextInfo methods", "name_pattern": _CALL_NAME,
@@ -1187,6 +1192,7 @@ class CapabilitiesHandler(BaseHandler):
                          {p: download_range_days(p) for p in ("1d",) + _DOWNLOAD_MINUTES}, default=1),
                          "single_day_requires_same_date": True}},
             "allowed_functions": readers,
+            "reader_errors": errors,
         }))
 
 

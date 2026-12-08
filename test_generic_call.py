@@ -199,3 +199,13 @@ def test_download_period_policy(period, end, rejected_end):
         with pytest.raises(qmt.HTTPError) as error:
             qmt.validate_download(invalid)
         assert error.value.status_code == 400
+
+
+def test_runner_without_module_level_inspect(monkeypatch):
+    # QMT executes the strategy source without keeping the module-level `inspect` name.
+    monkeypatch.delattr(qmt, "inspect")
+    h = handler(qmt.CapabilitiesHandler)
+    h.get()
+    caps = json.loads(h.write.call_args[0][0])
+    assert "get_market_data_ex" in caps["allowed_functions"] and caps["reader_errors"] == {}
+    assert call("get_echo", 1)["result"] == [1, None]
